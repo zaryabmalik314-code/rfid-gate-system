@@ -74,7 +74,7 @@ function deviceAllowed(sn) {
 if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 const PHOTOS_DIR = path.join(__dirname, 'photos');
 if (!fs.existsSync(PHOTOS_DIR)) fs.mkdirSync(PHOTOS_DIR, { recursive: true });
 // The photos volume also holds the register sheet and DB backups (CNICs, phones) — serve images only
@@ -472,10 +472,11 @@ async function handleScan(req, res) {
   // Auto-calculate current semester from roll number (e.g. "Fa-2025/BS CMAI/055")
   // DB semester is static from import; this derives the live value without touching DB
   let currentSem = student.semester;
-  const rollMatch = student.roll_number.match(/^(Fa|Sp)-(\d{4})\//i);
+  // Handles both "Fa26-BSCS-001" and "Sp-2026/BBA/032" roll formats
+  const rollMatch = student.roll_number.match(/^(Fa|Sp)-?(\d{2}|\d{4})[-\/]/i);
   if (rollMatch) {
     const startFall = rollMatch[1].toLowerCase() === 'fa';
-    const startYear = parseInt(rollMatch[2]);
+    const startYear = rollMatch[2].length === 2 ? 2000 + parseInt(rollMatch[2]) : parseInt(rollMatch[2]);
     const now = new Date();
     const curYear = now.getFullYear();
     const curFall = now.getMonth() >= 7; // Aug-Dec = Fall
@@ -2301,10 +2302,10 @@ async function processAitPunch(pin, deviceName) {
   }
 
   let currentSem = student.semester;
-  const rollMatch = student.roll_number && student.roll_number.match(/^(Fa|Sp)-(\d{4})\//i);
+  const rollMatch = student.roll_number && student.roll_number.match(/^(Fa|Sp)-?(\d{2}|\d{4})[-\/]/i);
   if (rollMatch) {
     const startFall = rollMatch[1].toLowerCase() === 'fa';
-    const startYear = parseInt(rollMatch[2]);
+    const startYear = rollMatch[2].length === 2 ? 2000 + parseInt(rollMatch[2]) : parseInt(rollMatch[2]);
     const now = new Date();
     const curYear = now.getFullYear();
     const curFall = now.getMonth() >= 7;
