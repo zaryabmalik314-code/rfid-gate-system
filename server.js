@@ -1665,8 +1665,25 @@ app.post('/api/students/remap-card', requireTeam, async (req, res) => {
     if (!student) return res.status(404).json({ error: 'Student not found' });
     const dup = await queryOne('SELECT roll_number, name FROM students WHERE UPPER(card_uid) = $1 AND id != $2', [card_uid.trim().toUpperCase(), student.id]);
     if (dup) return res.status(409).json({ error: `Card already assigned to ${dup.name} (${dup.roll_number})` });
-    await run('UPDATE students SET card_uid = $1, mapped_by = COALESCE(mapped_by, $2), mapped_at = NOW() WHERE id = $3', [card_uid.trim().toUpperCase(), 'ADMIN', student.id]);
-    res.json({ success: true, old_uid: student.card_uid, new_uid: card_uid.trim().toUpperCase(), student: student.name });
+    const newUid = card_uid.trim().toUpperCase();
+    const wb = loadExcel();
+    let rows = null, idx = -1;
+    if (wb) {
+      rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]]);
+      const exDup = rows.find(r => String(r.CardUID || '').trim().toUpperCase() === newUid && exRoll(r).toUpperCase() !== roll_number.trim().toUpperCase());
+      if (exDup) return res.status(409).json({ error: `Card already assigned to ${exName(exDup)} (${exRoll(exDup)})` });
+      idx = rows.findIndex(r => exRoll(r).toUpperCase() === roll_number.trim().toUpperCase());
+    }
+    await run('UPDATE students SET card_uid = $1, mapped_by = COALESCE(mapped_by, $2), mapped_at = NOW() WHERE id = $3', [newUid, 'ADMIN', student.id]);
+    // Keep the registration sheet in step, otherwise the old card stays "taken" there
+    if (idx !== -1) {
+      rows[idx].CardUID = newUid;
+      rows[idx].AssignedBy = req.teamMember ? req.teamMember.name : 'admin';
+      rows[idx].AssignedAt = new Date().toISOString();
+      wb.Sheets[wb.SheetNames[0]] = XLSX.utils.json_to_sheet(rows);
+      XLSX.writeFile(wb, REGISTER_EXCEL);
+    }
+    res.json({ success: true, old_uid: student.card_uid, new_uid: newUid, student: student.name });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
