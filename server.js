@@ -441,7 +441,9 @@ async function handleScan(req, res) {
   // Timetable check on entry
   let timetable = null;
   if (scanMode === 'entry' && result === 'allowed') {
-    const todayDay = DAYS[new Date().getDay()];
+    // Server runs in UTC; timetable is in Pakistan time (UTC+5, no DST)
+    const pkNow = new Date(Date.now() + 5 * 3600 * 1000);
+    const todayDay = DAYS[pkNow.getUTCDay()];
 
     let todayClasses = await query(
       `SELECT subject, time_start, time_end, room, teacher FROM timetable
@@ -466,7 +468,7 @@ async function handleScan(req, res) {
       );
       timetable = anyTt ? { has_classes: false, classes: [], next_class: null } : null;
     } else {
-      const nowTime = new Date().toTimeString().slice(0, 5);
+      const nowTime = pkNow.toISOString().slice(11, 16);
       const nextClass = todayClasses.find(c => c.time_start > nowTime) || null;
       timetable = { has_classes: true, classes: todayClasses, next_class: nextClass };
     }
