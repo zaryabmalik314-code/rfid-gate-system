@@ -77,6 +77,11 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 const PHOTOS_DIR = path.join(__dirname, 'photos');
 if (!fs.existsSync(PHOTOS_DIR)) fs.mkdirSync(PHOTOS_DIR, { recursive: true });
+// The photos volume also holds the register sheet and DB backups (CNICs, phones) — serve images only
+app.use('/photos', (req, res, next) => {
+  if (/^\/[^/]+\.(jpe?g|png)$/i.test(req.path)) return next();
+  res.status(404).end();
+});
 app.use('/photos', express.static(PHOTOS_DIR));
 
 const upload = multer({ dest: UPLOAD_DIR, limits: { fileSize: 25 * 1024 * 1024, files: 1 } });
@@ -1294,6 +1299,57 @@ app.get('/api/departments', requireAdmin, async (req, res) => {
 app.get('/api/timetable/departments', requireAdmin, async (req, res) => {
   const depts = await query('SELECT DISTINCT department FROM timetable ORDER BY department');
   res.json(depts.map(d => d.department));
+});
+
+// --- NIGHTLY BACKUP (Railway backups need Pro) — gzipped JSON on the photos volume, separate from the DB volume ---
+const zlib = require('zlib');
+const BACKUP_DIR = path.join(PHOTOS_DIR, 'backups');
+const BACKUP_TABLES = ['students', 'entry_logs', 'timetable', 'team_members', 'ait_users'];
+const BACKUP_KEEP = 7;
+
+async function runBackup() {
+  if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const dump = { created_at: new Date().toISOString(), tables: {} };
+  for (const t of BACKUP_TABLES) {
+    try { dump.tables[t] = await query(`SELECT * FROM ${t}`); } catch (e) { dump.tables[t] = { error: e.message }; }
+  }
+  const stamp = new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10);
+  const file = path.join(BACKUP_DIR, `egate-${stamp}.json.gz`);
+  fs.writeFileSync(file, zlib.gzipSync(JSON.stringify(dump)));
+  if (fs.existsSync(REGISTER_EXCEL)) fs.copyFileSync(REGISTER_EXCEL, path.join(BACKUP_DIR, `register-${stamp}.xlsx`));
+  for (const prefix of ['egate-', 'register-']) {
+    fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith(prefix)).sort().reverse().slice(BACKUP_KEEP)
+      .forEach(f => fs.unlinkSync(path.join(BACKUP_DIR, f)));
+  }
+  console.log(`[BACKUP] ${file} (${dump.tables.students.length} students)`);
+  return path.basename(file);
+}
+
+function scheduleNightlyBackup() {
+  const now = new Date();
+  const next = new Date(now);
+  next.setUTCHours(21, 0, 0, 0); // 2 AM PKT
+  if (next <= now) next.setUTCDate(next.getUTCDate() + 1);
+  setTimeout(async () => {
+    try { await runBackup(); } catch (e) { console.error('[BACKUP] Failed:', e.message); }
+    scheduleNightlyBackup();
+  }, next - now);
+}
+
+app.get('/api/backups', requireAdmin, (req, res) => {
+  if (!fs.existsSync(BACKUP_DIR)) return res.json([]);
+  res.json(fs.readdirSync(BACKUP_DIR).sort().reverse().map(f => ({ name: f, bytes: fs.statSync(path.join(BACKUP_DIR, f)).size })));
+});
+
+app.post('/api/backups/run', requireAdmin, async (req, res) => {
+  try { res.json({ success: true, file: await runBackup() }); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/backups/:name', requireAdmin, (req, res) => {
+  const name = path.basename(req.params.name);
+  const file = path.join(BACKUP_DIR, name);
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Not found' });
+  res.download(file, name);
 });
 
 // --- MANUAL RESET (admin) ---
@@ -2717,6 +2773,12 @@ async function start() {
     console.log(`  Gate Kiosk (Exit):  http://localhost:${PORT}/?mode=exit`);
     console.log(`  Admin Dashboard:    http://localhost:${PORT}/admin.html\n`);
     scheduleNightlyReset();
+    scheduleNightlyBackup();
+    // Make sure today's backup exists even if the server restarted past 2 AM
+    const todayStamp = new Date(Date.now() + 5 * 3600 * 1000).toISOString().slice(0, 10);
+    if (!fs.existsSync(path.join(BACKUP_DIR, `egate-${todayStamp}.json.gz`))) {
+      runBackup().catch(e => console.error('[BACKUP] Startup backup failed:', e.message));
+    }
   });
 }
 
