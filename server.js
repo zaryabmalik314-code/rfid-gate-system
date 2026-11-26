@@ -463,8 +463,8 @@ async function handleScan(req, res) {
     if (todayClasses.length === 0) {
       // Only claim "no classes today" if a timetable is actually loaded for this program; else show nothing
       const anyTt = await queryOne(
-        `SELECT 1 FROM timetable WHERE REPLACE(LOWER(department), ' ', '') = REPLACE(LOWER($1), ' ', '') AND semester = $2 LIMIT 1`,
-        [student.department, currentSem]
+        `SELECT 1 FROM timetable WHERE REPLACE(LOWER(department), ' ', '') = REPLACE(LOWER($1), ' ', '') AND semester = $2 AND LOWER(section) = LOWER($3) LIMIT 1`,
+        [student.department, currentSem, student.section]
       );
       timetable = anyTt ? { has_classes: false, classes: [], next_class: null } : null;
     } else {
@@ -1011,47 +1011,57 @@ const PORTAL_PROGRAMS = {
 };
 const SECTION_IDS = { 'A': 1, 'B': 2, 'C': 3, 'D': 4 };
 
-function portalGet(urlPath) {
+// Portal program name -> department name used in the students table
+const PORTAL_DEPT_MAP = {
+  'BBA (Hons)': 'BBA', 'BS Cyber Security': 'BS CySec', 'BEDA': 'BS EDA', 'BS DataScience': 'BS DS',
+  'BS DFCS': 'BS CR (DFCCI)', 'BS Mass Comm': 'BS MC', 'BS English': 'BS Eng.', 'BS NutritionDietetics': 'BS HND',
+  'MS Clinical Psychology': 'MSCP', 'MS/MPhil Mass Comm': 'M.Phil MC', 'MPhil English': 'M.Phil Eng.',
+  'BS Psychology': 'BS Psy', 'MS Psychology': 'MS Psy', 'PhD Management': 'Ph.D.MS', 'MBA (1.5)': 'MBA'
+};
+
+// Since Nov 2026 the portal redirects everything to a "Continue to Home Page" splash until the session has passed it
+let portalCookie = '';
+
+function portalRequest(method, urlPath, body) {
   return new Promise((resolve, reject) => {
-    const opts = {
-      hostname: PORTAL_HOST,
-      path: urlPath,
-      method: 'GET'
-    };
-    const req = https.request(opts, (res) => {
+    const headers = {};
+    if (portalCookie) headers.Cookie = portalCookie;
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      headers['Content-Length'] = Buffer.byteLength(body);
+    }
+    const req = https.request({ hostname: PORTAL_HOST, path: urlPath, method, headers }, (res) => {
+      const setCookie = (res.headers['set-cookie'] || []).map(c => c.split(';')[0]).find(c => c.startsWith('PHPSESSID='));
+      if (setCookie) portalCookie = setCookie;
       let html = '';
       res.on('data', chunk => html += chunk);
-      res.on('end', () => resolve(html));
+      res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location || '', html }));
     });
     req.on('error', reject);
     req.setTimeout(15000, () => { req.destroy(); reject(new Error('Portal request timeout')); });
+    if (body !== undefined) req.write(body);
     req.end();
   });
 }
 
-function portalPost(urlPath, body) {
-  return new Promise((resolve, reject) => {
-    const data = body;
-    const opts = {
-      hostname: PORTAL_HOST,
-      path: urlPath,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Content-Length': Buffer.byteLength(data)
-      }
-    };
-    const req = https.request(opts, (res) => {
-      let html = '';
-      res.on('data', chunk => html += chunk);
-      res.on('end', () => resolve(html));
-    });
-    req.on('error', reject);
-    req.setTimeout(15000, () => { req.destroy(); reject(new Error('Portal request timeout')); });
-    req.write(data);
-    req.end();
-  });
+async function portalLogin() {
+  portalCookie = '';
+  await portalRequest('GET', '/index.php');
+  await portalRequest('POST', '/index.php', 'login-btn=');
 }
+
+async function portalSend(method, urlPath, body) {
+  if (!portalCookie) await portalLogin();
+  let r = await portalRequest(method, urlPath, body);
+  if (r.status === 302 && /index\.php/i.test(r.location)) {
+    await portalLogin();
+    r = await portalRequest(method, urlPath, body);
+  }
+  return r.html;
+}
+
+function portalGet(urlPath) { return portalSend('GET', urlPath); }
+function portalPost(urlPath, body) { return portalSend('POST', urlPath, body); }
 
 function parseTimetableHtml(html) {
   const days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -1091,7 +1101,7 @@ async function fetchPortalPrograms(semLabel) {
     const html = await portalPost('/Semesters/ajax.php', `semester=${encodeURIComponent(semLabel)}`);
     console.log(`[SYNC] ajax.php response for "${semLabel}": ${html.length} chars, starts: ${html.substring(0, 150).replace(/\n/g, ' ')}`);
     const programs = {};
-    const optRegex = /<option value="(\d+)"[^>]*>([^<]+)<\/option>/g;
+    const optRegex = /<option value=["'](\d+)["'][^>]*>([^<]+)<\/option>/g;
     let m;
     while ((m = optRegex.exec(html)) !== null) {
       const name = m[2].trim();
@@ -1110,11 +1120,12 @@ async function fetchPortalSections(programId, semesterLabel) {
   try {
     const html = await portalPost('/Semesters/ajax.php', `program=${programId}&semester=${encodeURIComponent(semesterLabel)}`);
     const sections = {};
-    const optRegex = /<option value="(\d+)"[^>]*>([^<]+)<\/option>/g;
+    // Portal uses single-quoted values and labels like " Sec A"; students store just "A"
+    const optRegex = /<option value=["'](\d+)["'][^>]*>([^<]+)<\/option>/g;
     let m;
     while ((m = optRegex.exec(html)) !== null) {
-      const name = m[2].trim();
-      if (name && name !== 'Select Section') {
+      const name = m[2].trim().replace(/^Sec(tion)?\s*/i, '').trim();
+      if (name && !/^select/i.test(name)) {
         sections[name] = parseInt(m[1]);
       }
     }
@@ -1173,22 +1184,23 @@ app.post('/api/timetable/sync-portal', requireAdmin, async (req, res) => {
           ? Object.entries(sections)
           : Object.entries(SECTION_IDS);
 
-        for (const [secName, secId] of sectionEntries) {
+        const dept = PORTAL_DEPT_MAP[progName] || progName;
+        await Promise.all(sectionEntries.map(async ([secName, secId]) => {
           try {
             const html = await portalPost('/Semesters/semester_info/SEMESTER_TIMETABLE.php',
               `semester=${encodeURIComponent(semValue)}&program=${progId}&section=${secId}`
             );
             const classes = parseTimetableHtml(html);
-            if (classes.length === 0) continue;
+            if (classes.length === 0) return;
 
             for (const c of classes) {
-              allClasses.push([progName, semNum, secName, c.day_of_week, c.time_start, c.time_end, c.subject, c.room, c.teacher]);
+              allClasses.push([dept, semNum, secName, c.day_of_week, c.time_start, c.time_end, c.subject, c.room, c.teacher]);
             }
-            synced.push(`${progName} Sem ${semNum} Sec ${secName}: ${classes.length} classes`);
+            synced.push(`${dept} Sem ${semNum} Sec ${secName}: ${classes.length} classes`);
           } catch (e) {
             errors.push(`${progName} Sem ${semNum} Sec ${secName}: ${e.message}`);
           }
-        }
+        }));
       }
     }
 
