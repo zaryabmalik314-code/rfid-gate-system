@@ -1533,6 +1533,20 @@ app.post('/api/students/bulk-photo-upload', photoUpload.array('photos', 50), asy
   res.json({ success: true, matched, notFound, errors: errors.slice(0, 20), total: req.files.length });
 });
 
+app.post('/api/students/photo-by-roll', requireAdmin, photoUpload.single('photo'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No photo' });
+  const rollNo = (req.body.roll_number || '').trim();
+  if (!rollNo) { fs.unlinkSync(req.file.path); return res.status(400).json({ error: 'roll_number required' }); }
+  const student = await queryOne('SELECT id FROM students WHERE UPPER(roll_number) = $1', [rollNo.toUpperCase()]);
+  if (!student) { fs.unlinkSync(req.file.path); return res.status(404).json({ error: 'Student not found' }); }
+  const safeName = rollNo.replace(/[\/\\]/g, '_');
+  const ext = path.extname(req.file.originalname).toLowerCase() || '.jpeg';
+  const dest = path.join(PHOTOS_DIR, `${safeName}${ext}`);
+  fs.copyFileSync(req.file.path, dest); fs.unlinkSync(req.file.path);
+  await run('UPDATE students SET photo_url = $1 WHERE id = $2', [`/photos/${safeName}${ext}`, student.id]);
+  res.json({ success: true, roll_number: rollNo, photo_url: `/photos/${safeName}${ext}` });
+});
+
 app.post('/api/students/sync-photos', async (req, res) => {
   const token = (req.headers.authorization || '').replace('Bearer ', '') || req.query.token;
   if (!token || token !== GATE_TOKEN) return res.status(403).json({ error: 'Forbidden' });
