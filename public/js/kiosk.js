@@ -30,6 +30,7 @@ async function syncStudents() {
     } catch (storageErr) {}
     localStudents = data.students;
     setOnlineStatus(true);
+    flushOfflineQueue();
   } catch (e) {
     const cached = localStorage.getItem('lgu_students');
     if (cached) localStudents = JSON.parse(cached);
@@ -82,6 +83,43 @@ function offlineScan(uid) {
     return { found: true, result: 'denied', message: `${labels[student.status] || 'DENIED'} — OFFLINE`, student };
   }
   return { found: true, result: 'allowed', message: 'ENROLLED STUDENT — ALLOWED (OFFLINE)', student, mode: 'entry' };
+}
+
+// --- OFFLINE TAP QUEUE (uploaded to /api/scan/offline-batch on reconnect) ---
+const QUEUE_KEY = 'lgu_offline_queue';
+let flushing = false;
+
+function readQueue() {
+  try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch (e) { return []; }
+}
+
+function queueOfflineTap(uid, ts) {
+  const q = readQueue();
+  q.push({ card_uid: uid, gate_id: GATE_ID, ts: ts || new Date().toISOString() });
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(q.slice(-5000))); } catch (e) {}
+}
+
+async function flushOfflineQueue() {
+  if (flushing) return;
+  const q = readQueue();
+  if (!q.length) return;
+  flushing = true;
+  try {
+    const batch = q.slice(0, 200);
+    const res = await fetch('/api/scan/offline-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...gateHeaders },
+      body: JSON.stringify({ scans: batch })
+    });
+    if (!res.ok) return;
+    // Re-read in case taps were queued while uploading
+    const rest = readQueue().slice(batch.length);
+    try { localStorage.setItem(QUEUE_KEY, JSON.stringify(rest)); } catch (e) {}
+    if (rest.length) setTimeout(flushOfflineQueue, 1000);
+  } catch (e) {
+  } finally {
+    flushing = false;
+  }
 }
 
 syncStudents();
@@ -202,6 +240,7 @@ async function handleScan() {
 
   document.getElementById('student-photo').src = '';
   ownScanLock = Date.now();
+  const tapTime = new Date().toISOString();
 
   try {
     // Slow internet shouldn't leave a student standing at the gate — fall back to offline after 8s
@@ -219,8 +258,10 @@ async function handleScan() {
     setOnlineStatus(true);
     lastScanData = data;
     showResult(data);
+    flushOfflineQueue();
   } catch (err) {
     setOnlineStatus(false);
+    queueOfflineTap(uid, tapTime);
     const data = offlineScan(uid);
     lastScanData = data;
     showResult(data);

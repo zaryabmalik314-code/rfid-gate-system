@@ -309,6 +309,51 @@ app.post('/api/scan', requireGate, (req, res) => {
   });
 });
 
+// Taps the kiosk recorded while offline, uploaded when it reconnects
+app.post('/api/scan/offline-batch', requireGate, async (req, res) => {
+  const scans = Array.isArray(req.body && req.body.scans) ? req.body.scans.slice(0, 500) : [];
+  const now = Date.now();
+  let logged = 0, skipped = 0;
+  try {
+    const items = scans
+      .map(s => ({ uid: String(s.card_uid || '').trim().toUpperCase(), gate: String(s.gate_id || 'main').trim(), t: new Date(s.ts) }))
+      .filter(s => s.uid && !isNaN(s.t) && s.t.getTime() > now - 7 * 864e5 && s.t.getTime() <= now + 60e3)
+      .sort((a, b) => a.t - b.t);
+    for (const s of items) {
+      // Skip re-uploads, and taps the server already handled but answered too slowly for the kiosk
+      const dup = await queryOne(
+        `SELECT 1 FROM entry_logs e LEFT JOIN students st ON st.id = e.student_id
+         WHERE (UPPER(e.card_uid) = $1 OR UPPER(st.roll_number) = $1) AND e.timestamp BETWEEN $2::timestamptz - interval '30 seconds' AND $2::timestamptz + interval '30 seconds'`,
+        [s.uid, s.t]);
+      if (dup) { skipped++; continue; }
+      const st = await queryOne(
+        `SELECT id, card_uid, name, roll_number, status, expiry_year, suspended_until, inside_campus FROM students WHERE UPPER(card_uid) = $1 OR UPPER(roll_number) = $1`, [s.uid]);
+      if (!st) {
+        await run(`INSERT INTO entry_logs (card_uid, result, scan_mode, gate_id, timestamp) VALUES ($1, 'unknown', 'entry', $2, $3)`, [s.uid, s.gate, s.t]);
+        logged++; continue;
+      }
+      const mode = st.inside_campus ? 'exit' : 'entry';
+      const expired = st.expiry_year && s.t.getFullYear() > st.expiry_year;
+      const suspended = st.status === 'suspended' && st.suspended_until && new Date(st.suspended_until) > s.t;
+      const result = mode === 'exit' ? 'allowed' : (expired || suspended || st.status !== 'active') ? 'denied' : 'allowed';
+      await run(
+        `INSERT INTO entry_logs (card_uid, student_id, student_name, roll_number, status_at_entry, result, scan_mode, gate_id, timestamp)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [st.card_uid, st.id, st.name, st.roll_number, st.status, result, mode, s.gate, s.t]);
+      // Only move the inside/outside flag if nothing newer happened online and it's from the last 12h (nightly reset)
+      const newer = await queryOne('SELECT 1 FROM entry_logs WHERE student_id = $1 AND timestamp > $2', [st.id, s.t]);
+      if (result === 'allowed' && !newer && s.t.getTime() > now - 12 * 3600e3) {
+        await run('UPDATE students SET inside_campus = $1 WHERE id = $2', [mode === 'entry', st.id]);
+      }
+      logged++;
+    }
+    res.json({ success: true, logged, skipped, received: scans.length });
+  } catch (err) {
+    console.error('[offline-batch]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 async function handleScan(req, res) {
   const { card_uid, gate_id } = req.body;
   const gate = (gate_id || 'main').trim();
