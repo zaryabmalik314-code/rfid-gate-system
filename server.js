@@ -1348,16 +1348,19 @@ app.get('/api/register/stats', (req, res) => {
 app.get('/api/register/search', requireTeam, async (req, res) => {
   const { q } = req.query;
   if (!q) return res.status(400).json({ error: 'Query required' });
-  let query = q.trim().toUpperCase();
+  const rawQuery = q.trim().toUpperCase();
+  let query = rawQuery;
   const rollConvert = query.match(/^(FA|SP)-?(\d{4})\/(.+)\/(\d+)$/i);
   if (rollConvert) query = `${rollConvert[1]}${rollConvert[2].slice(2)}-${rollConvert[3].trim()}-${rollConvert[4]}`.toUpperCase();
+  // Sp-2026 rolls are stored in slash form, so match both the raw and converted query
+  const hit = s => { const u = String(s).toUpperCase(); return u.includes(query) || u.includes(rawQuery); };
 
   let matches = [];
   const wb = loadExcel();
   if (wb) {
     const ws = wb.Sheets[wb.SheetNames[0]];
     const rows = XLSX.utils.sheet_to_json(ws);
-    matches = rows.filter(r => exRoll(r).toUpperCase().includes(query) || exName(r).toUpperCase().includes(query))
+    matches = rows.filter(r => hit(exRoll(r)) || hit(exName(r)))
       .slice(0, 10).map(r => ({
         roll: exRoll(r), name: exName(r), father: exFather(r), degree: exDept(r),
         section: String(r['Class Section'] || r.section || '').trim(),
@@ -1368,8 +1371,8 @@ app.get('/api/register/search', requireTeam, async (req, res) => {
     const existingRolls = new Set(matches.map(m => m.roll.toUpperCase()));
     const dbRows = await pool.query(
       `SELECT name, roll_number, department, section, father_name, card_uid FROM students
-       WHERE (UPPER(name) LIKE $1 OR UPPER(roll_number) LIKE $1) LIMIT 10`,
-      [`%${query}%`]
+       WHERE (UPPER(name) LIKE $1 OR UPPER(roll_number) LIKE $1 OR UPPER(roll_number) LIKE $2) LIMIT 10`,
+      [`%${query}%`, `%${rawQuery}%`]
     );
     for (const r of dbRows.rows) {
       if (!existingRolls.has(r.roll_number.toUpperCase())) {
