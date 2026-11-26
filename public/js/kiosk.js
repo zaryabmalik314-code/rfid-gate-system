@@ -22,8 +22,12 @@ async function syncStudents() {
   try {
     const res = await fetch('/api/sync', { headers: gateHeaders });
     const data = await res.json();
-    localStorage.setItem('lgu_students', JSON.stringify(data.students));
-    localStorage.setItem('lgu_sync_time', data.synced_at);
+    // Don't let an error response wipe the good offline cache
+    if (!res.ok || !Array.isArray(data.students)) throw new Error('sync failed: ' + res.status);
+    try {
+      localStorage.setItem('lgu_students', JSON.stringify(data.students));
+      localStorage.setItem('lgu_sync_time', data.synced_at);
+    } catch (storageErr) {}
     localStudents = data.students;
     setOnlineStatus(true);
   } catch (e) {
@@ -50,11 +54,13 @@ function setOnlineStatus(online) {
 }
 
 function offlineScan(uid) {
-  if (!localStudents) {
+  if (!localStudents || !localStudents.length) {
     return { found: false, result: 'unknown', message: 'OFFLINE — NO CACHED DATA' };
   }
+  const cleanUid = (uid || '').trim().toUpperCase();
   const student = localStudents.find(s =>
-    s.card_uid.toUpperCase() === uid || s.roll_number.toUpperCase() === uid
+    (s.card_uid && s.card_uid.toUpperCase() === cleanUid) ||
+    (s.roll_number && s.roll_number.toUpperCase() === cleanUid)
   );
   if (!student) {
     return { found: false, result: 'unknown', message: 'UNREGISTERED CARD' };
@@ -198,11 +204,17 @@ async function handleScan() {
   ownScanLock = Date.now();
 
   try {
+    // Slow internet shouldn't leave a student standing at the gate — fall back to offline after 8s
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
     const res = await fetch('/api/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...gateHeaders },
-      body: JSON.stringify({ card_uid: uid, mode: GATE_MODE, gate_id: GATE_ID })
+      body: JSON.stringify({ card_uid: uid, mode: GATE_MODE, gate_id: GATE_ID }),
+      signal: ctrl.signal
     });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error('scan failed: ' + res.status);
     const data = await res.json();
     setOnlineStatus(true);
     lastScanData = data;

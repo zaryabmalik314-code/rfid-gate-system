@@ -148,6 +148,9 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: false
 });
+// Without these, a dropped DB connection or a throw in an async route kills the process (gate goes down)
+pool.on('error', err => console.error('[pg] idle client error:', err.message));
+process.on('unhandledRejection', err => console.error('[unhandledRejection]', err && err.stack || err));
 
 async function query(sql, params = []) {
   const res = await pool.query(sql, params);
@@ -294,7 +297,14 @@ const COOLDOWN_MS = parseInt(process.env.SCAN_COOLDOWN_MS || '180000');
 const lastExitTime = new Map();
 
 // --- SCAN ENDPOINT ---
-app.post('/api/scan', requireGate, async (req, res) => {
+app.post('/api/scan', requireGate, (req, res) => {
+  handleScan(req, res).catch(err => {
+    console.error('[scan] error:', err.message);
+    if (!res.headersSent) res.status(500).json({ error: 'scan failed' });
+  });
+});
+
+async function handleScan(req, res) {
   const { card_uid, gate_id } = req.body;
   const gate = (gate_id || 'main').trim();
 
@@ -449,7 +459,12 @@ app.post('/api/scan', requireGate, async (req, res) => {
       );
     }
     if (todayClasses.length === 0) {
-      timetable = { has_classes: false, classes: [], next_class: null };
+      // Only claim "no classes today" if a timetable is actually loaded for this program; else show nothing
+      const anyTt = await queryOne(
+        `SELECT 1 FROM timetable WHERE REPLACE(LOWER(department), ' ', '') = REPLACE(LOWER($1), ' ', '') AND semester = $2 LIMIT 1`,
+        [student.department, currentSem]
+      );
+      timetable = anyTt ? { has_classes: false, classes: [], next_class: null } : null;
     } else {
       const nowTime = new Date().toTimeString().slice(0, 5);
       const nextClass = todayClasses.find(c => c.time_start > nowTime) || null;
@@ -457,7 +472,7 @@ app.post('/api/scan', requireGate, async (req, res) => {
     }
   }
 
-  // Alert: student entered campus with no classes today
+  // Alert: student entered campus with no classes today (timetable is null when none is loaded for the program)
   if (timetable && !timetable.has_classes && scanMode === 'entry' && result === 'allowed') {
     sendAlert({
       timestamp: new Date().toISOString(),
@@ -514,7 +529,7 @@ app.post('/api/scan', requireGate, async (req, res) => {
     student: safeStudent
   });
   res.json({ found: true, result, message, student: safeStudent, mode: scanMode, timetable });
-});
+}
 
 // --- STUDENTS CRUD (admin-only) ---
 app.get('/api/students', requireAdmin, async (req, res) => {
@@ -882,7 +897,7 @@ app.get('/api/stats/detailed', requireAdmin, async (req, res) => {
 // --- SYNC (for offline kiosk) ---
 app.get('/api/sync', requireGate, async (req, res) => {
   const students = await query(
-    'SELECT name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, inside_campus, suspended_until, gender FROM students'
+    'SELECT card_uid, name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, inside_campus, suspended_until, gender FROM students'
   );
   res.json({ students, synced_at: new Date().toISOString() });
 });
@@ -1400,12 +1415,8 @@ app.post('/api/register/assign', requireTeam, async (req, res) => {
   const idx = rows.findIndex(r => exRoll(r).toUpperCase() === q);
   if (idx === -1) return res.status(404).json({ error: 'Roll number not found in Excel' });
 
-  rows[idx].CardUID = uid;
-  rows[idx].AssignedBy = req.teamMember ? req.teamMember.name : 'admin';
-  rows[idx].AssignedAt = new Date().toISOString();
-  const newWs = XLSX.utils.json_to_sheet(rows);
-  wb.Sheets[wb.SheetNames[0]] = newWs;
-  XLSX.writeFile(wb, REGISTER_EXCEL);
+  const dbDup = await queryOne('SELECT roll_number, name FROM students WHERE UPPER(card_uid) = $1 AND UPPER(roll_number) != $2', [uid, q]);
+  if (dbDup) return res.status(409).json({ error: `Card UID already assigned to ${dbDup.roll_number} (${dbDup.name})` });
 
   const student = rows[idx];
   const name = exName(student);
@@ -1422,7 +1433,7 @@ app.post('/api/register/assign', requireTeam, async (req, res) => {
 
   try {
     const mappedBy = req.teamMember ? req.teamMember.name : 'admin';
-    const existing = await queryOne('SELECT id FROM students WHERE roll_number = $1', [roll]);
+    const existing = await queryOne('SELECT id FROM students WHERE UPPER(roll_number) = UPPER($1)', [roll]);
     if (existing) {
       await run('UPDATE students SET card_uid = $1, mapped_by = $2, mapped_at = NOW() WHERE id = $3', [uid, mappedBy, existing.id]);
     } else {
@@ -1433,13 +1444,21 @@ app.post('/api/register/assign', requireTeam, async (req, res) => {
       );
     }
   } catch (dbErr) {
-    console.error('DB sync after card assign:', dbErr.message);
+    // The gate reads the DB, so never report success when the DB write failed
+    console.error('DB write on card assign:', dbErr.message);
+    return res.status(500).json({ error: 'Could not save card to gate database: ' + dbErr.message });
   }
+
+  rows[idx].CardUID = uid;
+  rows[idx].AssignedBy = req.teamMember ? req.teamMember.name : 'admin';
+  rows[idx].AssignedAt = new Date().toISOString();
+  wb.Sheets[wb.SheetNames[0]] = XLSX.utils.json_to_sheet(rows);
+  XLSX.writeFile(wb, REGISTER_EXCEL);
 
   res.json({ success: true, student: { roll, name, cardUid: uid } });
 });
 
-app.post('/api/register/unassign', requireAdmin, (req, res) => {
+app.post('/api/register/unassign', requireAdmin, async (req, res) => {
   // Only admin can unassign
   const { roll_number } = req.body;
   if (!roll_number) return res.status(400).json({ error: 'roll_number required' });
@@ -1451,6 +1470,15 @@ app.post('/api/register/unassign', requireAdmin, (req, res) => {
   const q = roll_number.trim().toUpperCase();
   const idx = rows.findIndex(r => exRoll(r).toUpperCase() === q);
   if (idx === -1) return res.status(404).json({ error: 'Roll number not found' });
+
+  // Revoke at the gate too: card_uid is NOT NULL UNIQUE, so swap in a fresh placeholder
+  try {
+    const maxUid = await queryOne("SELECT MAX(CAST(SUBSTRING(card_uid FROM 5) AS INTEGER)) as m FROM students WHERE card_uid ~ '^LGU-[0-9]+$'");
+    const placeholder = `LGU-${String((maxUid?.m || 0) + 1).padStart(5, '0')}`;
+    await run('UPDATE students SET card_uid = $1, mapped_by = NULL, mapped_at = NULL WHERE UPPER(roll_number) = $2', [placeholder, q]);
+  } catch (dbErr) {
+    return res.status(500).json({ error: 'Could not revoke card in gate database: ' + dbErr.message });
+  }
 
   rows[idx].CardUID = '';
   const newWs = XLSX.utils.json_to_sheet(rows);
