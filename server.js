@@ -2057,9 +2057,30 @@ app.delete('/api/team/:id', requireAdmin, async (req, res) => {
 app.get('/api/team/stats', requireAdmin, async (req, res) => {
   try {
     const total = await queryOne('SELECT COUNT(*) as c FROM students');
-    const mapped = await queryOne("SELECT COUNT(*) as c FROM students WHERE mapped_by IS NOT NULL");
-    const byMember = await pool.query("SELECT mapped_by, COUNT(*) as count FROM students WHERE mapped_by IS NOT NULL GROUP BY mapped_by ORDER BY count DESC");
+    // A student is mapped when they hold a real card; LGU-xxxxx is the placeholder
+    const mapped = await queryOne("SELECT COUNT(*) as c FROM students WHERE card_uid NOT LIKE 'LGU-%'");
+    const byMember = await pool.query("SELECT mapped_by, COUNT(*) as count FROM students WHERE mapped_by IS NOT NULL AND card_uid NOT LIKE 'LGU-%' GROUP BY mapped_by ORDER BY count DESC");
     res.json({ total: +total.c, mapped: +mapped.c, remaining: +total.c - +mapped.c, byMember: byMember.rows });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Restore "who assigned it, when" from the register sheet for cards the DB has no record of
+app.post('/api/register/sync-attribution', requireAdmin, async (req, res) => {
+  const wb = loadExcel();
+  if (!wb) return res.status(404).json({ error: 'Excel file not found' });
+  try {
+    let updated = 0;
+    for (const r of XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]])) {
+      const uid = String(r.CardUID || '').trim().toUpperCase();
+      const by = String(r.AssignedBy || '').trim();
+      if (!uid || !by) continue;
+      const at = new Date(r.AssignedAt);
+      const result = await pool.query(
+        'UPDATE students SET mapped_by = $1, mapped_at = $2 WHERE UPPER(roll_number) = $3 AND UPPER(card_uid) = $4 AND mapped_by IS NULL',
+        [by, isNaN(at) ? null : at, exRoll(r).toUpperCase(), uid]);
+      updated += result.rowCount;
+    }
+    res.json({ success: true, updated });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

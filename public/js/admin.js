@@ -1140,14 +1140,13 @@ async function loadTeamMembers() {
   const members = await res.json();
   const tbody = document.getElementById('team-tbody');
   if (!members.length) {
-    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:40px">No team members yet</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:40px">No team members yet</td></tr>';
     return;
   }
   tbody.innerHTML = members.map(m => {
     const created = new Date(m.created_at).toLocaleDateString();
     return `<tr>
       <td><strong>${m.name}</strong></td>
-      <td style="font-family:monospace;color:var(--muted)">${m.pin}</td>
       <td><span class="badge badge-${m.status === 'approved' ? 'allowed' : 'denied'}">${m.status}</span></td>
       <td style="font-size:12px;color:var(--muted)">${created}</td>
       <td><button class="btn-small btn-delete" onclick="deleteTeamMember(${m.id}, '${m.name}')">Remove</button></td>
