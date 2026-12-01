@@ -978,7 +978,10 @@ app.get('/api/sync', requireGate, async (req, res) => {
   const students = await query(
     'SELECT card_uid, name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, inside_campus, suspended_until, gender FROM students'
   );
-  res.json({ students, synced_at: new Date().toISOString() });
+  // Every gate screen pulls the whole list each minute, so compress it
+  if (!req.acceptsEncodings('gzip')) return res.json({ students, synced_at: new Date().toISOString() });
+  res.set({ 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding' });
+  res.send(require('zlib').gzipSync(JSON.stringify({ students, synced_at: new Date().toISOString() })));
 });
 
 // --- TIMETABLE ---
@@ -1496,10 +1499,13 @@ function getExcelStats(wb) {
   return { total, mapped, remaining: total - mapped };
 }
 
-app.get('/api/register/stats', (req, res) => {
-  const wb = loadExcel();
-  if (!wb) return res.status(404).json({ error: 'Excel file not found. Upload it first.' });
-  res.json(getExcelStats(wb));
+// Counted from the database: it holds every student, the sheet only those touched on this page
+app.get('/api/register/stats', async (req, res) => {
+  try {
+    const r = await queryOne("SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE card_uid NOT LIKE 'LGU-%') AS mapped FROM students");
+    const total = +r.total, mapped = +r.mapped;
+    res.json({ total, mapped, remaining: total - mapped });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // "m umar", "m.umar" and "Umar Muhammad" all find "Muhammad Umar"
