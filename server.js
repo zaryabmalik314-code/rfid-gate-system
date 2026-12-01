@@ -1502,42 +1502,70 @@ app.get('/api/register/stats', (req, res) => {
   res.json(getExcelStats(wb));
 });
 
-app.get('/api/register/search', requireTeam, async (req, res) => {
-  const { q } = req.query;
-  if (!q) return res.status(400).json({ error: 'Query required' });
-  const rawQuery = q.trim().toUpperCase();
-  let query = rawQuery;
-  const rollConvert = query.match(/^(FA|SP)-?(\d{4})\/(.+)\/(\d+)$/i);
-  if (rollConvert) query = `${rollConvert[1]}${rollConvert[2].slice(2)}-${rollConvert[3].trim()}-${rollConvert[4]}`.toUpperCase();
-  // Sp-2026 rolls are stored in slash form, so match both the raw and converted query
-  const hit = s => { const u = String(s).toUpperCase(); return u.includes(query) || u.includes(rawQuery); };
+// "m umar", "m.umar" and "Umar Muhammad" all find "Muhammad Umar"
+function nameWords(text) {
+  return String(text || '').toLowerCase().split(/[^a-z]+/).filter(Boolean)
+    .map(w => (/^(m|md|mohd|mohammad|mohammed|muhammed|muhamad|mohamed)$/.test(w) ? 'muhammad' : w));
+}
 
-  let matches = [];
-  const wb = loadExcel();
-  if (wb) {
-    const ws = wb.Sheets[wb.SheetNames[0]];
-    const rows = XLSX.utils.sheet_to_json(ws);
-    matches = rows.filter(r => hit(exRoll(r)) || hit(exName(r)))
-      .slice(0, 10).map(r => ({
-        roll: exRoll(r), name: exName(r), father: exFather(r), degree: exDept(r),
-        section: String(r['Class Section'] || r.section || '').trim(),
-        gender: r.Gender || r.gender || '', cardUid: r.CardUID || null
-      }));
-  }
-  if (matches.length < 10) {
-    const existingRolls = new Set(matches.map(m => m.roll.toUpperCase()));
-    const dbRows = await pool.query(
-      `SELECT name, roll_number, department, section, father_name, card_uid FROM students
-       WHERE (UPPER(name) LIKE $1 OR UPPER(roll_number) LIKE $1 OR UPPER(roll_number) LIKE $2) LIMIT 10`,
-      [`%${query}%`, `%${rawQuery}%`]
-    );
-    for (const r of dbRows.rows) {
-      if (!existingRolls.has(r.roll_number.toUpperCase())) {
-        matches.push({ roll: r.roll_number, name: r.name, father: r.father_name || '', degree: r.department, section: r.section || '', gender: '', cardUid: /^LGU-/i.test(r.card_uid || '') ? null : r.card_uid });
-      }
+// Lower rank = better match; null = no match. Search only: a person still picks the student.
+function searchRank(query, name, roll) {
+  const q = query.trim().toUpperCase();
+  const r = String(roll).toUpperCase();
+  const squash = v => v.replace(/[^A-Z0-9]/g, '');
+  if (squash(r) === squash(q)) return 0;
+  const want = nameWords(query);
+  const have = nameWords(name);
+  if (want.length && !/\d/.test(q)) {
+    const left = [...have];
+    const all = [...want].sort((a, b) => b.length - a.length).every(w => {
+      let i = left.indexOf(w);
+      if (i === -1) i = left.findIndex(h => h.startsWith(w));
+      if (i === -1) return false;
+      left.splice(i, 1);
+      return true;
+    });
+    if (all) {
+      const exact = want.every(w => have.includes(w));
+      return exact && have.length === want.length ? 1 : exact ? 2 : 3;
     }
   }
-  res.json(matches.slice(0, 10));
+  if (r.includes(q) || String(name).toUpperCase().includes(q)) return 4;
+  // "DFCCI-024", "sp 2026 bba 32": ignore spaces and punctuation in roll numbers
+  const sq = squash(q);
+  if (/\d/.test(sq) && sq.length >= 4 && squash(r).includes(sq)) return 4;
+  return null;
+}
+
+app.get('/api/register/search', requireTeam, async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: 'Query required' });
+
+  const found = [];
+  const seen = new Set();
+  const wb = loadExcel();
+  if (wb) {
+    for (const r of XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]])) {
+      const roll = exRoll(r);
+      seen.add(roll.toUpperCase());
+      const rank = searchRank(q, exName(r), roll);
+      if (rank === null) continue;
+      found.push({ rank, roll, name: exName(r), father: exFather(r), degree: exDept(r),
+        section: String(r['Class Section'] || r.section || '').trim(),
+        gender: r.Gender || r.gender || '', cardUid: r.CardUID || null });
+    }
+  }
+  const dbRows = await pool.query('SELECT name, roll_number, department, section, father_name, card_uid FROM students');
+  for (const r of dbRows.rows) {
+    if (seen.has(r.roll_number.toUpperCase())) continue;
+    const rank = searchRank(q, r.name, r.roll_number);
+    if (rank === null) continue;
+    found.push({ rank, roll: r.roll_number, name: r.name, father: r.father_name || '', degree: r.department,
+      section: r.section || '', gender: '', cardUid: /^LGU-/i.test(r.card_uid || '') ? null : r.card_uid });
+  }
+  // Best match first; among equals, students still waiting for a card come first
+  found.sort((a, b) => a.rank - b.rank || !!a.cardUid - !!b.cardUid || a.name.localeCompare(b.name));
+  res.json(found.slice(0, 20).map(({ rank, ...m }) => m));
 });
 
 app.post('/api/register/assign', requireTeam, async (req, res) => {
