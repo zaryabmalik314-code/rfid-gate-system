@@ -9,6 +9,8 @@ const urlParams = new URLSearchParams(window.location.search);
 const GATE_MODE = urlParams.get('mode') === 'exit' ? 'exit' : 'entry';
 const GATE_ID = urlParams.get('gate') || 'main';
 const GATE_TOKEN = urlParams.get('token') || '';
+// Optional: &dir=in or &dir=out makes this screen show only that machine's scans
+const GATE_DIR = { in: 'entry', out: 'exit' }[urlParams.get('dir')] || '';
 
 // --- SERVICE WORKER ---
 if ('serviceWorker' in navigator) {
@@ -416,7 +418,7 @@ function resetToIdle() {
 document.addEventListener('DOMContentLoaded', () => {
   const badge = document.getElementById('gate-badge');
   const gateNames = { gate7: 'GATE 7 — ADMISSION', gate4: 'GATE 4 — PARKING', main: 'MAIN GATE', parking: 'PARKING GATE' };
-  badge.textContent = gateNames[GATE_ID] || GATE_ID.toUpperCase();
+  badge.textContent = (gateNames[GATE_ID] || GATE_ID.toUpperCase()) + (GATE_DIR ? (GATE_DIR === 'entry' ? ' — IN' : ' — OUT') : '');
   if (GATE_ID === 'gate4' || GATE_ID === 'parking') badge.className = 'k-gate gate-exit';
 
   document.getElementById('scan-btn').addEventListener('click', handleScan);
@@ -452,7 +454,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const data = JSON.parse(e.data);
         if (data.type === 'scan') {
           updateEntryCount();
-          if (data.gate_id === GATE_ID && Date.now() - ownScanLock > 5000) {
+          if (data.gate_id === GATE_ID && (!GATE_DIR || data.mode === GATE_DIR) && Date.now() - ownScanLock > 5000) {
             showResult(data);
           }
         }

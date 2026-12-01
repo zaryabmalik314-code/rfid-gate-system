@@ -66,9 +66,27 @@ function requireGate(req, res, next) {
 const AIT_DEVICE_SN = (process.env.AIT_DEVICE_SN || '')
   .split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
 
+// AIT_DEVICE_MAP="SERIAL=gate7:in,SERIAL=gate7:out,..." fixes each machine's gate and direction
+const AIT_DEVICE_MAP = new Map();
+for (const entry of (process.env.AIT_DEVICE_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {
+  const m = entry.match(/^([A-Za-z0-9]+)\s*=\s*(gate\d+)\s*:\s*(in|out)$/i);
+  if (!m) { console.error(`[ait] BAD AIT_DEVICE_MAP entry "${entry}" — expected SERIAL=gate7:in or SERIAL=gate7:out`); continue; }
+  AIT_DEVICE_MAP.set(m[1].toUpperCase(), { gate: m[2].toLowerCase(), mode: m[3].toLowerCase() === 'in' ? 'entry' : 'exit' });
+}
+
 function deviceAllowed(sn) {
-  if (!AIT_DEVICE_SN.length) return false;
-  return AIT_DEVICE_SN.includes(String(sn || '').trim().toUpperCase());
+  const key = String(sn || '').trim().toUpperCase();
+  return !!key && (AIT_DEVICE_SN.includes(key) || AIT_DEVICE_MAP.has(key));
+}
+
+// Unmapped machines keep the old behaviour: Gate 4, direction alternating per student
+function deviceFor(sn) {
+  return AIT_DEVICE_MAP.get(String(sn || '').trim().toUpperCase()) || { gate: 'gate4', mode: null };
+}
+
+// Device clocks are set from our replies, so send Pakistan time (UTC+5, no DST)
+function deviceTime() {
+  return new Date(Date.now() + 5 * 3600 * 1000).toISOString().replace('T', ' ').substring(0, 19);
 }
 
 if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -203,6 +221,10 @@ aitWss.on('connection', (ws, req) => {
     try { data = JSON.parse(raw); } catch { return; }
     const cmd = data.cmd;
     const sn = data.sn || '';
+    if (!deviceAllowed(sn || deviceSn)) {
+      console.warn(`[ait-ws] REJECTED unknown device sn=${sn || deviceSn} cmd=${cmd}`);
+      return ws.close();
+    }
     if (sn && !deviceSn) {
       deviceSn = sn.toUpperCase();
       aitDeviceSockets.set(deviceSn, ws);
@@ -213,10 +235,10 @@ aitWss.on('connection', (ws, req) => {
       console.log(`[ait-ws] Device ${sn} registering — model=${data.devinfo?.modelname} fw=${data.devinfo?.firmware}`);
       ws.send(JSON.stringify({
         ret: 'reg', sn, result: true,
-        cloudtime: new Date().toISOString().replace('T', ' ').substring(0, 19),
+        cloudtime: deviceTime(),
         nosenduser: true, nosendlog: 0, tryseconds: 120, realtime: 1, transinterval: 1
       }));
-      ws.send(JSON.stringify({ cmd: 'settime', cloudtime: new Date().toISOString().replace('T', ' ').substring(0, 19) }));
+      ws.send(JSON.stringify({ cmd: 'settime', cloudtime: deviceTime() }));
       // Flush any pending commands
       aitFlushQueue(sn, ws);
       return;
@@ -225,7 +247,7 @@ aitWss.on('connection', (ws, req) => {
     if (cmd === 'checklive') {
       ws.send(JSON.stringify({
         ret: 'checklive', result: true,
-        cloudtime: new Date().toISOString().replace('T', ' ').substring(0, 19)
+        cloudtime: deviceTime()
       }));
       aitFlushQueue(sn, ws);
       return;
@@ -238,12 +260,12 @@ aitWss.on('connection', (ws, req) => {
       for (const rec of logArr) {
         const pin = String(rec.enrollid || rec.pin || '').toUpperCase();
         if (!pin) continue;
-        const logKey = `${pin}:${rec.time || rec.logtime}`;
+        const logKey = `${sn || deviceSn}:${pin}:${rec.time || rec.logtime}`;
         if (aitProcessedLogs.has(logKey)) continue;
         aitProcessedLogs.add(logKey);
-        await processAitPunch(pin, rec.name);
+        await processAitPunch(pin, rec.name, sn || deviceSn);
       }
-      ws.send(JSON.stringify({ ret: cmd, result: true, cloudtime: new Date().toISOString().replace('T', ' ').substring(0, 19), access: 1 }));
+      ws.send(JSON.stringify({ ret: cmd, result: true, cloudtime: deviceTime(), access: 1 }));
       return;
     }
 
@@ -2157,7 +2179,7 @@ app.post('/pub/api', async (req, res) => {
     return res.json({
       ret: 'reg',
       result: true,
-      cloudtime: new Date().toISOString().replace('T', ' ').substring(0, 19),
+      cloudtime: deviceTime(),
       nosenduser: false,
       nosendlog: false,
       cloudSn: sn,
@@ -2177,7 +2199,7 @@ app.post('/pub/api', async (req, res) => {
     return res.json({
       ret: 'checklive',
       result: true,
-      cloudtime: new Date().toISOString().replace('T', ' ').substring(0, 19)
+      cloudtime: deviceTime()
     });
   }
 
@@ -2191,14 +2213,14 @@ app.post('/pub/api', async (req, res) => {
       const pin = String(rec.enrollid || rec.pin || rec.userId || rec.empCode || rec.id || '').toUpperCase();
       if (!pin) continue;
       lastPin = pin;
-      const logKey = `${pin}:${rec.time || rec.logtime}`;
+      const logKey = `${sn}:${pin}:${rec.time || rec.logtime}`;
       if (aitProcessedLogs.has(logKey)) {
-        lastVerdict = aitLastVerdict.get(pin) || lastVerdict;
+        lastVerdict = aitLastVerdict.get(`${sn}:${pin}`) || lastVerdict;
         continue;
       }
       aitProcessedLogs.add(logKey);
       console.log(`[ait] Log: pin=${pin} name=${rec.name} mode=${rec.mode} time=${rec.time || rec.logtime}`);
-      lastVerdict = await processAitPunch(pin, rec.name);
+      lastVerdict = await processAitPunch(pin, rec.name, sn);
     }
     return res.json(aitAccessResponse('sendlog', lastPin, lastVerdict, { count: logArr.length }));
   }
@@ -2208,7 +2230,7 @@ app.post('/pub/api', async (req, res) => {
     const rec = data.record || data;
     const pin = String(rec.enrollid || rec.pin || rec.userId || rec.empCode || '').toUpperCase();
     console.log(`[ait] Realtime log: pin=${pin} name=${rec.name} mode=${rec.mode} time=${rec.time || rec.logtime}`);
-    const verdict = pin ? await processAitPunch(pin, rec.name) : null;
+    const verdict = pin ? await processAitPunch(pin, rec.name, sn) : null;
     return res.json(aitAccessResponse(cmd, pin, verdict));
   }
 
@@ -2247,13 +2269,15 @@ app.all('/pub/*', (req, res) => {
   res.json({ ret: 'ok', result: true, returnCode: 0 });
 });
 
-async function processAitPunch(pin, deviceName) {
+async function processAitPunch(pin, deviceName, sn) {
   const now = Date.now();
-  const lastPunch = aitPunchCooldown.get(pin);
+  const dev = deviceFor(sn);
+  const punchKey = `${sn}:${pin}`; // per machine, so "in" then "out" a few seconds apart both count
+  const lastPunch = aitPunchCooldown.get(punchKey);
   if (lastPunch && now - lastPunch < AIT_COOLDOWN_MS) {
-    return aitLastVerdict.get(pin) || { result: 'allowed', message: 'OK' };
+    return aitLastVerdict.get(punchKey) || { result: 'allowed', message: 'OK' };
   }
-  aitPunchCooldown.set(pin, now);
+  aitPunchCooldown.set(punchKey, now);
 
   let student = await queryOne(
     `SELECT id, card_uid, name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, inside_campus, suspended_until
@@ -2277,7 +2301,7 @@ async function processAitPunch(pin, deviceName) {
       console.log(`[ait] Auto-linked enrollid=${pin} to student ${student.name} (${student.roll_number})`);
     }
   }
-  const gate = 'gate4';
+  const gate = dev.gate;
   let result, message;
 
   if (!student) {
@@ -2285,7 +2309,7 @@ async function processAitPunch(pin, deviceName) {
     await run(
       `INSERT INTO entry_logs (card_uid, student_id, student_name, roll_number, status_at_entry, result, scan_mode, gate_id)
        VALUES ($1, NULL, NULL, NULL, NULL, $2, $3, $4)`,
-      [pin, result, 'entry', gate]
+      [pin, result, dev.mode || 'entry', gate]
     );
     sendAlert({
       timestamp: new Date().toISOString(),
@@ -2295,14 +2319,14 @@ async function processAitPunch(pin, deviceName) {
     });
     broadcast('scan', {
       type: 'scan', timestamp: new Date().toISOString(), card_uid: pin,
-      found: false, result, mode: 'entry', gate_id: gate, message
+      found: false, result, mode: dev.mode || 'entry', gate_id: gate, message
     });
     const verdict = { result, message };
-    aitLastVerdict.set(pin, verdict);
+    aitLastVerdict.set(punchKey, verdict);
     return verdict;
   }
 
-  const scanMode = student.inside_campus ? 'exit' : 'entry';
+  const scanMode = dev.mode || (student.inside_campus ? 'exit' : 'entry');
   const currentYear = new Date().getFullYear();
   const isExpired = student.expiry_year && currentYear > student.expiry_year;
 
@@ -2366,7 +2390,7 @@ async function processAitPunch(pin, deviceName) {
   }
 
   const verdict = { result, message, name: student.name };
-  aitLastVerdict.set(pin, verdict);
+  aitLastVerdict.set(punchKey, verdict);
   return verdict;
 }
 
@@ -2417,6 +2441,7 @@ app.post('/iclock/cdata', iclockRaw, async (req, res) => {
   console.log(`[iclock] POST from ${sn} table=${table} body=${body.substring(0, 200)}`);
 
   if (table === 'ATTLOG' && body.trim()) {
+    const dev = deviceFor(sn);
     // Each line: PIN\ttimestamp\tstatus\tverify\tworkcode\treserved
     const lines = body.trim().split('\n');
     for (const line of lines) {
@@ -2445,7 +2470,7 @@ app.post('/iclock/cdata', iclockRaw, async (req, res) => {
         await run(
           `INSERT INTO entry_logs (card_uid, student_id, student_name, roll_number, status_at_entry, result, scan_mode, gate_id)
            VALUES ($1, NULL, NULL, NULL, NULL, $2, $3, $4)`,
-          [uid, result, 'entry', 'gate-4']
+          [uid, result, dev.mode || 'entry', dev.gate]
         );
         sendAlert({
           timestamp: new Date().toISOString(),
@@ -2453,20 +2478,19 @@ app.post('/iclock/cdata', iclockRaw, async (req, res) => {
           severity: 'critical',
           student_name: null,
           roll_number: null,
-          gate_id: 'gate-4',
+          gate_id: dev.gate,
           title: 'UNREGISTERED CARD',
           detail: `Unknown PIN ${uid} from AIT device ${sn}`
         });
         broadcast('scan', {
           timestamp: new Date().toISOString(),
           card_uid: uid, student_name: null, roll_number: null,
-          result, mode: 'entry', gate_id: 'gate-4', message
+          type: 'scan', result, mode: dev.mode || 'entry', gate_id: dev.gate, message
         });
         continue;
       }
 
-      // Auto-detect direction
-      const scanMode = student.inside_campus ? 'exit' : 'entry';
+      const scanMode = dev.mode || (student.inside_campus ? 'exit' : 'entry');
       const currentYear = new Date().getFullYear();
       const isExpired = student.expiry_year && currentYear > student.expiry_year;
 
@@ -2500,13 +2524,13 @@ app.post('/iclock/cdata', iclockRaw, async (req, res) => {
       await run(
         `INSERT INTO entry_logs (card_uid, student_id, student_name, roll_number, status_at_entry, result, scan_mode, gate_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [student.card_uid || uid, student.id, student.name, student.roll_number, student.status, result, scanMode, 'gate-4']
+        [student.card_uid || uid, student.id, student.name, student.roll_number, student.status, result, scanMode, dev.gate]
       );
 
       const { card_uid: _cuid2, ...safeStd } = student;
       broadcast('scan', {
         type: 'scan', timestamp: new Date().toISOString(),
-        found: true, result, message, mode: scanMode, gate_id: 'gate-4',
+        found: true, result, message, mode: scanMode, gate_id: dev.gate,
         student_name: student.name, roll_number: student.roll_number,
         department: student.department, photo_url: student.photo_url,
         student: safeStd
@@ -2522,7 +2546,7 @@ app.post('/iclock/cdata', iclockRaw, async (req, res) => {
           roll_number: student.roll_number,
           department: student.department,
           photo_url: student.photo_url,
-          gate_id: 'gate-4',
+          gate_id: dev.gate,
           title: message,
           detail: `${student.name} (${student.roll_number}) — ${message}`
         });
@@ -2841,6 +2865,7 @@ async function start() {
     console.log(`  Gate Kiosk (Entry): http://localhost:${PORT}/`);
     console.log(`  Gate Kiosk (Exit):  http://localhost:${PORT}/?mode=exit`);
     console.log(`  Admin Dashboard:    http://localhost:${PORT}/admin.html\n`);
+    for (const [sn, d] of AIT_DEVICE_MAP) console.log(`  Device ${sn}: ${d.gate} ${d.mode}`);
     scheduleNightlyReset();
     scheduleNightlyBackup();
     // Make sure today's backup exists even if the server restarted past 2 AM
