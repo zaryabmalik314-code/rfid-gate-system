@@ -432,6 +432,10 @@ uidInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDe
 let searchTimeout;
 rollInput.addEventListener('input', () => {
   clearTimeout(searchTimeout);
+  // Typing again drops the previous match, so it can never be assigned by mistake
+  currentMatch = null;
+  searchResults = []; ddIndex = -1;
+  assignBtn.style.display = 'none';
   const q = rollInput.value.trim();
   if (q.length < 2) { hideDropdown(); matchBox.className = 'match-box'; currentMatch = null; return; }
   searchTimeout = setTimeout(() => searchRoll(q), 250);
@@ -465,6 +469,7 @@ function highlightDD() {
 async function searchRoll(q) {
   const res = await teamFetch('/api/register/search?q=' + encodeURIComponent(q));
   const matches = await res.json();
+  if (q !== rollInput.value.trim()) return; // an older search answering late
   searchResults = matches;
   ddIndex = -1;
 
@@ -615,6 +620,8 @@ async function addStudent() {
 let remapTimer = null;
 document.getElementById('remap-search').addEventListener('input', function() {
   clearTimeout(remapTimer);
+  document.getElementById('remap-roll2').value = '';
+  document.getElementById('remap-selected').innerHTML = '';
   const q = this.value.trim();
   const dd = document.getElementById('remap-dropdown');
   if (q.length < 2) { dd.classList.add('hidden'); return; }
@@ -623,7 +630,11 @@ document.getElementById('remap-search').addEventListener('input', function() {
       const res = await teamFetch('/api/register/search?q=' + encodeURIComponent(q));
       const list = await res.json();
       if (!list.length) { dd.innerHTML = '<div style="padding:10px;color:var(--muted)">No match</div>'; dd.classList.remove('hidden'); return; }
-      dd.innerHTML = list.map(s => `<div class="search-item" onclick="selectRemap('${esc(s.roll)}','${esc(s.name)}','${esc(s.degree)}','${esc(s.cardUid || '')}')" style="padding:8px 12px;cursor:pointer;border-bottom:1px solid var(--border)"><strong>${esc(s.name)}</strong> <span style="color:var(--muted);font-size:12px">${esc(s.roll)} • ${esc(s.degree)}</span>${s.cardUid ? '<span style="color:var(--orange);font-size:11px;margin-left:6px">UID: '+esc(s.cardUid)+'</span>' : ''}</div>`).join('');
+      dd.innerHTML = list.map((s, i) => `<div class="search-item" data-i="${i}" style="padding:8px 12px;cursor:pointer;border-bottom:1px solid var(--border)"><strong>${esc(s.name)}</strong> <span style="color:var(--muted);font-size:12px">${esc(s.roll)} • ${esc(s.degree)}</span>${s.cardUid ? '<span style="color:var(--orange);font-size:11px;margin-left:6px">UID: '+esc(s.cardUid)+'</span>' : ''}</div>`).join('');
+      dd.querySelectorAll('.search-item').forEach(el => el.addEventListener('click', () => {
+        const s = list[+el.dataset.i];
+        selectRemap(s.roll, s.name, s.degree, s.cardUid || '');
+      }));
       dd.classList.remove('hidden');
     } catch(e) {}
   }, 300);
@@ -643,14 +654,8 @@ async function remapCard2() {
   const uid = document.getElementById('remap-uid2').value.trim();
   const searchVal = document.getElementById('remap-search').value.trim();
   const res_el = document.getElementById('remap-result2');
-  if (!roll && searchVal) {
-    try {
-      const sr = await teamFetch('/api/register/search?q=' + encodeURIComponent(searchVal));
-      const list = await sr.json();
-      if (list.length === 1) { roll = list[0].roll; }
-      else if (list.length > 1) { res_el.className = ''; res_el.style.background = 'rgba(239,68,68,0.15)'; res_el.style.color = 'var(--red)'; res_el.textContent = 'Multiple matches — pick from dropdown or type exact roll number'; return; }
-    } catch(e) {}
-  }
+  // Nothing picked: send the typed text; the server accepts only an exact full roll number
+  if (!roll) roll = searchVal;
   if (!roll || !uid) { res_el.className = ''; res_el.style.background = 'rgba(239,68,68,0.15)'; res_el.style.color = 'var(--red)'; res_el.textContent = 'Enter student name/roll and Card UID'; return; }
   try {
     const res = await teamFetch('/api/students/remap-card', { method: 'POST', headers: teamHeaders(), body: JSON.stringify({ roll_number: roll, card_uid: uid }) });

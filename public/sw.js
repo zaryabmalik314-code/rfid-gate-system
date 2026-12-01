@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lgu-gate-v20';
+const CACHE_NAME = 'lgu-gate-v21';
 const ASSETS = [
   '/',
   '/index.html',

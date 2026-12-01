@@ -449,7 +449,11 @@ document.addEventListener('DOMContentLoaded', () => {
   function connectWS() {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${location.host}/?token=${encodeURIComponent(GATE_TOKEN)}`);
+    let watchdog = null;
+    const alive = () => { clearTimeout(watchdog); watchdog = setTimeout(() => ws.close(), 45000); };
+    ws.onopen = alive;
     ws.onmessage = (e) => {
+      alive();
       try {
         const data = JSON.parse(e.data);
         if (data.type === 'scan') {
@@ -460,7 +464,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } catch (err) {}
     };
-    ws.onclose = () => setTimeout(connectWS, 5000);
+    ws.onclose = () => { clearTimeout(watchdog); setTimeout(connectWS, 2000); };
     ws.onerror = () => ws.close();
   }
   connectWS();

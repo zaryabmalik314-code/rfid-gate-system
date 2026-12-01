@@ -209,6 +209,8 @@ function sendAlert(data) {
 wss.on('connection', (ws) => {
   ws.on('error', () => {});
 });
+// Keep gate screens' connections alive; they reconnect if these stop arriving
+setInterval(() => broadcast('ping', {}), 20000);
 
 // --- AIT DEVICE WEBSOCKET (/pub/chat) ---
 aitWss.on('connection', (ws, req) => {
@@ -1531,7 +1533,7 @@ app.get('/api/register/search', requireTeam, async (req, res) => {
     );
     for (const r of dbRows.rows) {
       if (!existingRolls.has(r.roll_number.toUpperCase())) {
-        matches.push({ roll: r.roll_number, name: r.name, father: r.father_name || '', degree: r.department, section: r.section || '', gender: '', cardUid: r.card_uid });
+        matches.push({ roll: r.roll_number, name: r.name, father: r.father_name || '', degree: r.department, section: r.section || '', gender: '', cardUid: /^LGU-/i.test(r.card_uid || '') ? null : r.card_uid });
       }
     }
   }
@@ -1552,8 +1554,25 @@ app.post('/api/register/assign', requireTeam, async (req, res) => {
   const dupUid = rows.find(r => String(r.CardUID || '').toUpperCase() === uid);
   if (dupUid) return res.status(409).json({ error: `Card UID already assigned to ${exRoll(dupUid)} (${exName(dupUid)})` });
 
-  const idx = rows.findIndex(r => exRoll(r).toUpperCase() === q);
-  if (idx === -1) return res.status(404).json({ error: 'Roll number not found in Excel' });
+  if (/^LGU-/.test(uid)) return res.status(400).json({ error: 'That is a placeholder ID, not a card number' });
+  let idx = rows.findIndex(r => exRoll(r).toUpperCase() === q);
+  if (idx === -1) {
+    // Added on the portal after the sheet was uploaded: take the row from the database
+    const s = await queryOne('SELECT * FROM students WHERE UPPER(roll_number) = $1', [q]);
+    if (!s) return res.status(404).json({ error: 'Roll number not found' });
+    if (!/^LGU-/i.test(s.card_uid || '')) return res.status(409).json({ error: `${s.name} already has card ${s.card_uid}. Use Remap Card.` });
+    idx = rows.push({
+      'Student Roll No.': s.roll_number, 'Student Name': s.name, 'Father Name': s.father_name || '', 'Degree': s.department,
+      'Class Section': s.section || '', 'CNIC': s.cnic || '', 'Mobile No.': s.phone || '', 'CardUID': ''
+    }) - 1;
+  }
+  const current = String(rows[idx].CardUID || '').trim().toUpperCase();
+  if (current) return res.status(409).json({ error: `${exName(rows[idx])} already has card ${current}. Use Remap Card.` });
+
+  const own = await queryOne('SELECT card_uid, name FROM students WHERE UPPER(roll_number) = $1', [q]);
+  if (own && !/^LGU-/i.test(own.card_uid || '') && String(own.card_uid).toUpperCase() !== uid) {
+    return res.status(409).json({ error: `${own.name} already has card ${own.card_uid}. Use Remap Card.` });
+  }
 
   const dbDup = await queryOne('SELECT roll_number, name FROM students WHERE UPPER(card_uid) = $1 AND UPPER(roll_number) != $2', [uid, q]);
   if (dbDup) return res.status(409).json({ error: `Card UID already assigned to ${dbDup.roll_number} (${dbDup.name})` });
@@ -1589,11 +1608,15 @@ app.post('/api/register/assign', requireTeam, async (req, res) => {
     return res.status(500).json({ error: 'Could not save card to gate database: ' + dbErr.message });
   }
 
-  rows[idx].CardUID = uid;
-  rows[idx].AssignedBy = req.teamMember ? req.teamMember.name : 'admin';
-  rows[idx].AssignedAt = new Date().toISOString();
-  wb.Sheets[wb.SheetNames[0]] = XLSX.utils.json_to_sheet(rows);
-  XLSX.writeFile(wb, REGISTER_EXCEL);
+  const latest = loadExcel();
+  const latestRows = XLSX.utils.sheet_to_json(latest.Sheets[latest.SheetNames[0]]);
+  let at = latestRows.findIndex(r => exRoll(r).toUpperCase() === q);
+  if (at === -1) at = latestRows.push(rows[idx]) - 1;
+  latestRows[at].CardUID = uid;
+  latestRows[at].AssignedBy = req.teamMember ? req.teamMember.name : 'admin';
+  latestRows[at].AssignedAt = new Date().toISOString();
+  latest.Sheets[latest.SheetNames[0]] = XLSX.utils.json_to_sheet(latestRows);
+  XLSX.writeFile(latest, REGISTER_EXCEL);
 
   res.json({ success: true, student: { roll, name, cardUid: uid } });
 });
@@ -1620,10 +1643,12 @@ app.post('/api/register/unassign', requireAdmin, async (req, res) => {
     return res.status(500).json({ error: 'Could not revoke card in gate database: ' + dbErr.message });
   }
 
-  rows[idx].CardUID = '';
-  const newWs = XLSX.utils.json_to_sheet(rows);
-  wb.Sheets[wb.SheetNames[0]] = newWs;
-  XLSX.writeFile(wb, REGISTER_EXCEL);
+  const latest = loadExcel();
+  const latestRows = XLSX.utils.sheet_to_json(latest.Sheets[latest.SheetNames[0]]);
+  const at = latestRows.findIndex(r => exRoll(r).toUpperCase() === q);
+  if (at !== -1) latestRows[at].CardUID = '';
+  latest.Sheets[latest.SheetNames[0]] = XLSX.utils.json_to_sheet(latestRows);
+  XLSX.writeFile(latest, REGISTER_EXCEL);
 
   res.json({ success: true });
 });
@@ -1845,11 +1870,16 @@ app.post('/api/students/remap-card', requireTeam, async (req, res) => {
     await run('UPDATE students SET card_uid = $1, mapped_by = COALESCE(mapped_by, $2), mapped_at = NOW() WHERE id = $3', [newUid, 'ADMIN', student.id]);
     // Keep the registration sheet in step, otherwise the old card stays "taken" there
     if (idx !== -1) {
-      rows[idx].CardUID = newUid;
-      rows[idx].AssignedBy = req.teamMember ? req.teamMember.name : 'admin';
-      rows[idx].AssignedAt = new Date().toISOString();
-      wb.Sheets[wb.SheetNames[0]] = XLSX.utils.json_to_sheet(rows);
-      XLSX.writeFile(wb, REGISTER_EXCEL);
+      const latest = loadExcel();
+      const latestRows = XLSX.utils.sheet_to_json(latest.Sheets[latest.SheetNames[0]]);
+      const at = latestRows.findIndex(r => exRoll(r).toUpperCase() === roll_number.trim().toUpperCase());
+      if (at !== -1) {
+        latestRows[at].CardUID = newUid;
+        latestRows[at].AssignedBy = req.teamMember ? req.teamMember.name : 'admin';
+        latestRows[at].AssignedAt = new Date().toISOString();
+        latest.Sheets[latest.SheetNames[0]] = XLSX.utils.json_to_sheet(latestRows);
+        XLSX.writeFile(latest, REGISTER_EXCEL);
+      }
     }
     res.json({ success: true, old_uid: student.card_uid, new_uid: newUid, student: student.name });
   } catch (err) { res.status(500).json({ error: err.message }); }
@@ -2120,6 +2150,7 @@ app.get('/api/ait/users', requireAdmin, async (req, res) => {
 app.post('/api/ait/link', requireAdmin, async (req, res) => {
   const { enrollid, student_id } = req.body;
   if (!enrollid || !student_id) return res.status(400).json({ error: 'enrollid and student_id required' });
+  await run('UPDATE students SET ait_pin = NULL WHERE ait_pin = $1 AND id != $2', [String(enrollid), student_id]);
   await run('UPDATE students SET ait_pin = $1 WHERE id = $2', [String(enrollid), student_id]);
   await run('UPDATE ait_users SET student_id = $1 WHERE enrollid = $2', [student_id, String(enrollid)]);
   res.json({ success: true });
@@ -2285,21 +2316,13 @@ async function processAitPunch(pin, deviceName, sn) {
     [pin]
   );
 
-  // Auto-link: device sends short name (e.g. "ZARYAB"), DB has full name ("Muhammad Zaryab Malik")
-  if (!student && deviceName) {
-    const nameParts = deviceName.trim().split(/\s+/).filter(Boolean);
-    if (nameParts.length) {
-      const likePattern = '%' + nameParts.map(p => p.toUpperCase()).join('%') + '%';
-      student = await queryOne(
-        `SELECT id, card_uid, name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, inside_campus, suspended_until
-         FROM students WHERE UPPER(name) LIKE $1 AND ait_pin IS NULL LIMIT 1`,
-        [likePattern]
-      );
-    }
-    if (student) {
-      await run('UPDATE students SET ait_pin = $1 WHERE id = $2', [pin, student.id]);
-      console.log(`[ait] Auto-linked enrollid=${pin} to student ${student.name} (${student.roll_number})`);
-    }
+  // Never guess from the device's short name. IDs loaded as 100000 + student id resolve exactly.
+  if (!student && /^\d{6}$/.test(pin) && Number(pin) > 100000) {
+    student = await queryOne(
+      `SELECT id, card_uid, name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, inside_campus, suspended_until
+       FROM students WHERE id = $1`,
+      [Number(pin) - 100000]
+    );
   }
   const gate = dev.gate;
   let result, message;
@@ -2329,6 +2352,10 @@ async function processAitPunch(pin, deviceName, sn) {
   const scanMode = dev.mode || (student.inside_campus ? 'exit' : 'entry');
   const currentYear = new Date().getFullYear();
   const isExpired = student.expiry_year && currentYear > student.expiry_year;
+  if (scanMode === 'entry' && student.status === 'suspended' && student.suspended_until && new Date(student.suspended_until) <= new Date()) {
+    await run("UPDATE students SET status = 'active', suspended_until = NULL WHERE id = $1", [student.id]);
+    student.status = 'active';
+  }
 
   if (scanMode === 'exit') {
     result = 'allowed'; message = 'EXIT RECORDED — GOODBYE';
@@ -2454,103 +2481,7 @@ app.post('/iclock/cdata', iclockRaw, async (req, res) => {
       const verify = parts[3] ? parseInt(parts[3]) : 0;
 
       console.log(`[iclock] Punch: PIN=${pin} time=${timestamp} status=${status} verify=${verify}`);
-
-      // PIN is the user ID on the device — match to student by card_uid or roll_number
-      const uid = pin.toUpperCase();
-      const student = await queryOne(
-        `SELECT id, card_uid, name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, inside_campus, suspended_until
-         FROM students WHERE UPPER(card_uid) = $1 OR UPPER(roll_number) = $1`,
-        [uid]
-      );
-
-      let result, message;
-      if (!student) {
-        result = 'unknown';
-        message = 'UNREGISTERED CARD';
-        await run(
-          `INSERT INTO entry_logs (card_uid, student_id, student_name, roll_number, status_at_entry, result, scan_mode, gate_id)
-           VALUES ($1, NULL, NULL, NULL, NULL, $2, $3, $4)`,
-          [uid, result, dev.mode || 'entry', dev.gate]
-        );
-        sendAlert({
-          timestamp: new Date().toISOString(),
-          alert_type: 'unknown_card',
-          severity: 'critical',
-          student_name: null,
-          roll_number: null,
-          gate_id: dev.gate,
-          title: 'UNREGISTERED CARD',
-          detail: `Unknown PIN ${uid} from AIT device ${sn}`
-        });
-        broadcast('scan', {
-          timestamp: new Date().toISOString(),
-          card_uid: uid, student_name: null, roll_number: null,
-          type: 'scan', result, mode: dev.mode || 'entry', gate_id: dev.gate, message
-        });
-        continue;
-      }
-
-      const scanMode = dev.mode || (student.inside_campus ? 'exit' : 'entry');
-      const currentYear = new Date().getFullYear();
-      const isExpired = student.expiry_year && currentYear > student.expiry_year;
-
-      if (scanMode === 'exit') {
-        result = 'allowed';
-        message = 'EXIT RECORDED';
-        await run('UPDATE students SET inside_campus = FALSE WHERE id = $1', [student.id]);
-      } else if (isExpired) {
-        result = 'denied';
-        message = 'CARD EXPIRED';
-      } else if (student.status === 'suspended' && student.suspended_until) {
-        const suspEnd = new Date(student.suspended_until);
-        if (suspEnd > new Date()) {
-          result = 'denied';
-          message = 'SUSPENDED';
-        } else {
-          await run("UPDATE students SET status = 'active', suspended_until = NULL WHERE id = $1", [student.id]);
-          result = 'allowed';
-          message = 'SUSPENSION ENDED — WELCOME BACK';
-          await run('UPDATE students SET inside_campus = TRUE WHERE id = $1', [student.id]);
-        }
-      } else if (student.status !== 'active') {
-        result = 'denied';
-        message = student.status.toUpperCase() + ' — ENTRY DENIED';
-      } else {
-        result = 'allowed';
-        message = 'ENTRY ALLOWED';
-        await run('UPDATE students SET inside_campus = TRUE WHERE id = $1', [student.id]);
-      }
-
-      await run(
-        `INSERT INTO entry_logs (card_uid, student_id, student_name, roll_number, status_at_entry, result, scan_mode, gate_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [student.card_uid || uid, student.id, student.name, student.roll_number, student.status, result, scanMode, dev.gate]
-      );
-
-      const { card_uid: _cuid2, ...safeStd } = student;
-      broadcast('scan', {
-        type: 'scan', timestamp: new Date().toISOString(),
-        found: true, result, message, mode: scanMode, gate_id: dev.gate,
-        student_name: student.name, roll_number: student.roll_number,
-        department: student.department, photo_url: student.photo_url,
-        student: safeStd
-      });
-
-      // Alert for denied entries
-      if (result === 'denied') {
-        sendAlert({
-          timestamp: new Date().toISOString(),
-          alert_type: student.status === 'suspended' ? 'suspended_entry' : isExpired ? 'expired_card' : 'denied_entry',
-          severity: 'warning',
-          student_name: student.name,
-          roll_number: student.roll_number,
-          department: student.department,
-          photo_url: student.photo_url,
-          gate_id: dev.gate,
-          title: message,
-          detail: `${student.name} (${student.roll_number}) — ${message}`
-        });
-      }
+      if (pin) await processAitPunch(pin.toUpperCase(), null, sn);
     }
   }
 
