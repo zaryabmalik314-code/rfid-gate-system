@@ -429,8 +429,22 @@ function downloadTemplate() {
   a.click();
 }
 
-function exportStudents() {
-  window.location.href = '/api/students/export?token=' + encodeURIComponent(getToken());
+// A plain link can't send the login header, so fetch the file and save it
+async function exportStudents() {
+  try {
+    const res = await authFetch('/api/students/export');
+    if (!res.ok) throw new Error('server returned ' + res.status);
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `students_export_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (e) {
+    if (e.message !== 'Session expired') alert('Export failed: ' + e.message);
+  }
 }
 
 async function uploadPhotos() {
