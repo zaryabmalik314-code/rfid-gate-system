@@ -1697,26 +1697,46 @@ app.get('/api/register/recent', requireTeam, (req, res) => {
   res.json(mapped);
 });
 
-app.get('/api/register/download', (req, res) => {
+// Spreadsheet layout the team uses: card number beside the name, text cells so leading zeros survive
+const STUDENT_SHEET_COLS = ['Roll Number', 'Name', 'Father Name', 'Department', 'Section', 'Card UID', 'Status', 'Phone', 'CNIC', 'Assigned By', 'Assigned At (PKT)'];
+const STUDENT_SHEET_SQL = `SELECT roll_number, name, father_name, department, section, card_uid, status, phone, cnic, mapped_by, mapped_at FROM students`;
+function pktStamp(t) { return t ? new Date(new Date(t).getTime() + 5 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ') : ''; }
+function addStudentSheet(wb, title, rows) {
+  const aoa = [STUDENT_SHEET_COLS, ...rows.map(r => [r.roll_number, r.name, r.father_name || '', r.department, r.section || '',
+    /^LGU-/i.test(r.card_uid) ? '' : r.card_uid, r.status, r.phone || '', r.cnic || '', r.mapped_by || '', pktStamp(r.mapped_at)].map(String))];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [28, 28, 26, 22, 9, 14, 10, 15, 18, 16, 18].map(wch => ({ wch }));
+  ws['!autofilter'] = { ref: `A1:K${aoa.length}` };
+  XLSX.utils.book_append_sheet(wb, ws, title);
+}
+function sendWorkbook(res, wb, name) {
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename=${name}_${pktStamp(new Date()).slice(0, 10)}.xlsx`);
+  res.send(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+}
+
+// Download Mapped Excel: every student who has a card
+app.get('/api/register/download', async (req, res) => {
   const token = req.query.token || (req.headers.authorization || '').slice(7);
   const session = adminSessions.get(token);
   if (!session || session.expires < Date.now()) return res.status(401).json({ error: 'Admin login required' });
-  if (!fs.existsSync(REGISTER_EXCEL)) return res.status(404).json({ error: 'No Excel file found' });
-  res.download(REGISTER_EXCEL, 'enrolled_students_mapped.xlsx');
+  try {
+    const { rows } = await pool.query(`${STUDENT_SHEET_SQL} WHERE card_uid NOT LIKE 'LGU-%' ORDER BY department, roll_number`);
+    const wb = XLSX.utils.book_new();
+    addStudentSheet(wb, 'Mapped Students', rows);
+    sendWorkbook(res, wb, 'mapped_students');
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// Export All Students: mapped students first, then everyone still waiting for a card
 app.get('/api/students/export', requireAdmin, async (req, res) => {
-  const { rows } = await pool.query(
-    `SELECT card_uid, name, roll_number, department, semester, section, status, enrollment_year, expiry_year, phone, cnic, gender, mapped_by, mapped_at
-     FROM students ORDER BY roll_number`
-  );
-  const ws = XLSX.utils.json_to_sheet(rows);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Students');
-  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
-  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  res.setHeader('Content-Disposition', 'attachment; filename=students_export.xlsx');
-  res.send(buf);
+  try {
+    const { rows } = await pool.query(`${STUDENT_SHEET_SQL} ORDER BY department, roll_number`);
+    const wb = XLSX.utils.book_new();
+    addStudentSheet(wb, 'Mapped Students', rows.filter(r => !/^LGU-/i.test(r.card_uid)));
+    addStudentSheet(wb, 'Without Card', rows.filter(r => /^LGU-/i.test(r.card_uid)));
+    sendWorkbook(res, wb, 'students_export');
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 const photoUpload = multer({ dest: 'uploads/', limits: { fileSize: 5 * 1024 * 1024 } });
