@@ -1567,3 +1567,39 @@ tr:hover td { background: rgba(88, 166, 255, 0.03); }
   .stats-grid { grid-template-columns: repeat(2, 1fr); }
   .an-summary { grid-template-columns: 1fr; }
 }
+
+
+/* ========== STUDENT PROFILE POPUP ========== */
+.name-link { cursor: pointer; }
+strong.name-link:hover { color: var(--accent); text-decoration: underline; }
+img.name-link:hover { outline: 2px solid var(--accent); }
+.profile-modal { max-width: 680px; width: 94%; max-height: 90vh; overflow-y: auto; }
+.pf-top { display: flex; gap: 20px; align-items: center; margin-bottom: 8px; }
+.pf-photo { width: 110px; height: 110px; border-radius: 12px; object-fit: cover; border: 1px solid var(--border); background: var(--surface2); flex-shrink: 0; }
+.pf-photo-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 40px; color: var(--text); }
+.pf-photo-empty span { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.pf-name { font-size: 24px; font-weight: 700; color: var(--text); line-height: 1.2; }
+.pf-roll { font-size: 15px; color: var(--text-secondary); margin: 4px 0 10px; }
+.pf-badges { display: flex; gap: 8px; flex-wrap: wrap; }
+.pf-pill { padding: 4px 12px; border-radius: 6px; font-size: 13px; font-weight: 600; background: var(--surface2); color: var(--text); }
+.pf-active { background: var(--green-dim); color: var(--green); }
+.pf-frozen { background: var(--orange-dim); color: var(--orange); }
+.pf-suspended { background: var(--red-dim); color: var(--red); }
+.pf-graduated, .pf-dropped { background: var(--purple-dim); color: var(--purple); }
+.pf-inside { background: var(--accent-dim); color: var(--accent); }
+.pf-section { font-size: 15px; font-weight: 700; color: var(--text); margin: 20px 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.pf-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.pf-field { background: var(--surface2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+.pf-label { font-size: 13px; color: var(--text-secondary); margin-bottom: 4px; }
+.pf-value { font-size: 16px; color: var(--text); font-weight: 500; word-break: break-word; }
+.pf-value small { font-size: 13px; color: var(--text-secondary); font-weight: 400; }
+.pf-mono { font-family: Consolas, monospace; }
+.pf-warn { color: var(--orange); }
+.pf-bad { color: var(--red); }
+.pf-history { font-size: 14px; color: var(--text-secondary); }
+.pf-scan { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 8px; padding: 8px 4px; border-bottom: 1px solid var(--border); color: var(--text); font-size: 14px; }
+.pf-r-allowed { color: var(--green); }
+.pf-r-denied, .pf-r-unknown { color: var(--red); }
+.pf-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 22px; }
+.pf-btn { font-size: 14px; padding: 8px 18px; }
+@media (max-width: 560px) { .pf-grid { grid-template-columns: 1fr; } .pf-top { flex-direction: column; text-align: center; } }

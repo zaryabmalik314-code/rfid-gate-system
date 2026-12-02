@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/admin.css?v=40">
+  <link rel="stylesheet" href="css/admin.css?v=41">
 </head>
 <body>
 
@@ -570,6 +570,17 @@
     </div>
   </div>
 
-  <script src="js/admin.js?v=33"></script>
+  <!-- Student Profile -->
+  <div class="modal-overlay hidden" id="profile-overlay" onclick="closeProfile()">
+    <div class="modal profile-modal" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h2>Student Profile</h2>
+        <button class="modal-close" onclick="closeProfile()">&times;</button>
+      </div>
+      <div class="modal-body" id="profile-body"></div>
+    </div>
+  </div>
+
+  <script src="js/admin.js?v=34"></script>
 </body>
 </html>

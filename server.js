@@ -649,6 +649,17 @@ app.get('/api/students', requireAdmin, async (req, res) => {
   res.json({ students, total, page: safePage, pages: Math.ceil(total / safeLimit) });
 });
 
+app.get('/api/students/:id/history', requireAdmin, async (req, res) => {
+  const id = parseInt(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Bad id' });
+  try {
+    const total = await queryOne('SELECT COUNT(*) AS c FROM entry_logs WHERE student_id = $1', [id]);
+    const logs = await query(
+      'SELECT timestamp, gate_id, scan_mode, result FROM entry_logs WHERE student_id = $1 ORDER BY timestamp DESC LIMIT 10', [id]);
+    res.json({ total: +total.c, logs });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.post('/api/students', requireAdmin, async (req, res) => {
   const { card_uid, name, roll_number, department, semester, section, status, photo_url, enrollment_year, expiry_year, father_name, cnic, phone, gender } = req.body;
   try {

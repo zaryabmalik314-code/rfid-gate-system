@@ -132,6 +132,7 @@ async function loadStudents(page = currentStudentPage) {
     tbody.innerHTML = '<tr><td colspan="12" style="text-align:center;color:var(--muted);padding:40px">No students found</td></tr>';
   } else {
     const currentYear = new Date().getFullYear();
+    data.students.forEach(s => { studentCache[s.id] = s; });
     tbody.innerHTML = data.students.map(s => {
       const isExpired = s.expiry_year && currentYear > s.expiry_year;
       const validStr = s.enrollment_year && s.expiry_year ? `${s.enrollment_year}-${s.expiry_year}` : '—';
@@ -146,8 +147,8 @@ async function loadStudents(page = currentStudentPage) {
       const genderColor = s.gender === 'Male' ? 'var(--accent)' : s.gender === 'Female' ? '#e879f9' : 'var(--muted)';
       return `
       <tr>
-        <td><img src="${s.photo_url}" class="photo-small" alt="${s.name}"></td>
-        <td><strong>${s.name}</strong><br><span style="font-size:10px;color:var(--muted)">${s.father_name || ''}</span></td>
+        <td><img src="${s.photo_url}" class="photo-small name-link" alt="${s.name}" onclick="openProfile(${s.id})"></td>
+        <td><strong class="name-link" onclick="openProfile(${s.id})">${s.name}</strong><br><span style="font-size:10px;color:var(--muted)">${s.father_name || ''}</span></td>
         <td>${s.roll_number}</td>
         <td style="font-size:11px;color:var(--muted)">${s.card_uid}</td>
         <td>${s.department}</td>
@@ -1043,6 +1044,82 @@ async function loadAlertsFromDB() {
     alertsLoaded = true;
   } catch (e) {}
 }
+
+// --- STUDENT PROFILE (click a name or photo in the Students table) ---
+const studentCache = {};
+const escHtml = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pktTime = t => new Date(t).toLocaleString('en-GB', { timeZone: 'Asia/Karachi', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
+
+async function openProfile(id) {
+  const s = studentCache[id];
+  if (!s) return;
+  const overlay = document.getElementById('profile-overlay');
+  const body = document.getElementById('profile-body');
+  const hasCard = s.card_uid && !/^LGU-/i.test(s.card_uid);
+  const expired = s.expiry_year && new Date().getFullYear() > s.expiry_year;
+  const field = (label, value, cls = '') => `<div class="pf-field"><div class="pf-label">${label}</div><div class="pf-value ${cls}">${value || '—'}</div></div>`;
+  const photo = s.photo_url && !s.photo_url.includes('ui-avatars.com')
+    ? `<img src="${escHtml(s.photo_url)}" class="pf-photo" alt="">`
+    : `<div class="pf-photo pf-photo-empty">${escHtml((s.name || '?')[0].toUpperCase())}<span>No photo</span></div>`;
+  const statusLabel = { active: 'Enrolled', graduated: 'Graduated', frozen: 'Frozen', suspended: 'Suspended', dropped: 'Dropped' }[s.status] || s.status;
+  body.innerHTML = `
+    <div class="pf-top">
+      ${photo}
+      <div class="pf-title">
+        <div class="pf-name">${escHtml(s.name)}</div>
+        <div class="pf-roll">${escHtml(s.roll_number)}</div>
+        <div class="pf-badges">
+          <span class="pf-pill pf-${escHtml(s.status)}">${escHtml(statusLabel)}</span>
+          <span class="pf-pill ${s.inside_campus ? 'pf-inside' : 'pf-outside'}">${s.inside_campus ? 'Inside campus' : 'Outside campus'}</span>
+        </div>
+      </div>
+    </div>
+    <div class="pf-section">Card and access</div>
+    <div class="pf-grid">
+      ${field('Card number', hasCard ? escHtml(s.card_uid) : 'No card yet', hasCard ? 'pf-mono' : 'pf-warn')}
+      ${field('Card assigned by', s.mapped_by ? escHtml(s.mapped_by) + (s.mapped_at ? '<br><small>' + pktTime(s.mapped_at) + '</small>' : '') : '')}
+      ${field('Face machine ID', s.ait_pin ? escHtml(s.ait_pin) : 'Not linked')}
+      ${field('Valid', s.enrollment_year ? `${s.enrollment_year} to ${s.expiry_year || 'no end date'}${expired ? ' (expired)' : ''}` : '', expired ? 'pf-bad' : '')}
+      ${s.status === 'suspended' && s.suspended_until ? field('Suspended until', pktTime(s.suspended_until), 'pf-bad') : ''}
+    </div>
+    <div class="pf-section">Student</div>
+    <div class="pf-grid">
+      ${field('Father name', escHtml(s.father_name))}
+      ${field('Gender', escHtml(s.gender))}
+      ${field('CNIC', escHtml(s.cnic), 'pf-mono')}
+      ${field('Phone', escHtml(s.phone), 'pf-mono')}
+    </div>
+    <div class="pf-section">Academic</div>
+    <div class="pf-grid">
+      ${field('Department', escHtml(s.department))}
+      ${field('Semester', escHtml(s.semester))}
+      ${field('Section', escHtml(s.section))}
+      ${field('Added to E-GATE', s.created_at ? pktTime(s.created_at) : '')}
+    </div>
+    <div class="pf-section">Recent gate scans <span id="pf-total"></span></div>
+    <div id="pf-history" class="pf-history">Loading...</div>
+    <div class="pf-actions">
+      <button class="btn-small btn-edit pf-btn" onclick="closeProfile(); editStudent(studentCache[${s.id}])">Edit student</button>
+      <button class="btn-small pf-btn" onclick="closeProfile()">Close</button>
+    </div>`;
+  overlay.classList.remove('hidden');
+  try {
+    const res = await authFetch(`/api/students/${s.id}/history`);
+    const h = await res.json();
+    document.getElementById('pf-total').textContent = h.total ? `(${h.total} in total)` : '';
+    document.getElementById('pf-history').innerHTML = h.logs.length
+      ? h.logs.map(l => `<div class="pf-scan"><span>${pktTime(l.timestamp)}</span><span>${escHtml((l.gate_id || '').replace('gate', 'Gate '))}</span><span>${l.scan_mode === 'exit' ? 'Exit' : 'Entry'}</span><span class="pf-r-${escHtml(l.result)}">${escHtml(l.result)}</span></div>`).join('')
+      : 'No scans yet';
+  } catch (e) {
+    const box = document.getElementById('pf-history');
+    if (box) box.textContent = 'Could not load scans';
+  }
+}
+
+function closeProfile() {
+  document.getElementById('profile-overlay').classList.add('hidden');
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeProfile(); });
 
 // --- STUDENT DETAIL MODAL ---
 async function openStudentDetail(alertData) {
